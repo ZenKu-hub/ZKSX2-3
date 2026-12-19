@@ -1,0 +1,308 @@
+# ARMSX2&3: un solo APK que lleva dentro ZKSX2 (PS2) y ARMSX3 (PS3) y los instala/abre.
+# Cada emulador sigue siendo un programa independiente. El lanzador es código propio y sencillo.
+name: Compilar ARMSX2&3 (combinado)
+on: workflow_dispatch
+
+jobs:
+  combinado:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: propio
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Conseguir los APK de ZKSX2 y ARMSX3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p launcher/app/src/main/assets
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName -q '[.[].tagName | select(startswith("v1.0-"))][0]')
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "::error::No hay ningún Release de ZKSX2. Ejecuta primero 'Compilar ZKSX2'."; exit 1
+          fi
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p ZKSX2.apk --output launcher/app/src/main/assets/zksx2.apk
+          gh release download armsx3-1.9.4 --repo "$GITHUB_REPOSITORY" -p ARMSX3.apk --output launcher/app/src/main/assets/armsx3.apk \
+            || { echo "::error::No hay Release de ARMSX3. Ejecuta primero 'Compilar ARMSX3' hasta que termine bien."; exit 1; }
+          ls -la launcher/app/src/main/assets
+      - name: Preparar clave de firma
+        env:
+          CLAVE: ${{ secrets.ZKSX2_CLAVE }}
+        run: |
+          mkdir -p launcher
+          set -e
+          if [ -z "$CLAVE" ]; then
+            echo "::error::Falta el secreto ZKSX2_CLAVE (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          K="$GITHUB_WORKSPACE/launcher/zksx2.jks"
+          if [ -f propio/clave-zksx2.enc ]; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in propio/clave-zksx2.enc -out "$K" -pass env:CLAVE \
+              || { echo "::error::La contraseña de ZKSX2_CLAVE no coincide con la usada al crear la clave."; exit 1; }
+          else
+            keytool -genkeypair -keystore "$K" -storepass zksx2-firma -keypass zksx2-firma \
+              -alias zksx2 -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=ZKSX2"
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in "$K" -out propio/clave-zksx2.enc -pass env:CLAVE
+            cd propio
+            git config user.name "ZKSX2 build"
+            git config user.email "zksx2@users.noreply.github.com"
+            git add clave-zksx2.enc
+            git commit -q -m "Clave de firma de ZKSX2 (cifrada)"
+            git push -q
+          fi
+      - name: Escribir el lanzador
+        run: |
+          set -e
+          mkdir -p "$(dirname launcher/settings.gradle)"
+          cat > launcher/settings.gradle <<'FIN_DEL_ARCHIVO'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "lanzador"
+          include ':app'
+          FIN_DEL_ARCHIVO
+          mkdir -p "$(dirname launcher/build.gradle)"
+          cat > launcher/build.gradle <<'FIN_DEL_ARCHIVO'
+          plugins { id 'com.android.application' version '8.7.3' apply false }
+          FIN_DEL_ARCHIVO
+          mkdir -p "$(dirname launcher/gradle.properties)"
+          cat > launcher/gradle.properties <<'FIN_DEL_ARCHIVO'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=false
+          FIN_DEL_ARCHIVO
+          mkdir -p "$(dirname launcher/app/build.gradle)"
+          cat > launcher/app/build.gradle <<'FIN_DEL_ARCHIVO'
+          plugins { id 'com.android.application' }
+
+          android {
+              namespace 'com.zksx23.hub'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.zksx23.hub'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode Integer.parseInt(System.getenv('NUM') ?: '1')
+                  versionName '1.0'
+              }
+              androidResources { noCompress 'apk' }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              signingConfigs {
+                  release {
+                      storeFile file('../zksx2.jks')
+                      storePassword 'zksx2-firma'
+                      keyAlias 'zksx2'
+                      keyPassword 'zksx2-firma'
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                  }
+              }
+          }
+          FIN_DEL_ARCHIVO
+          mkdir -p "$(dirname launcher/app/src/main/AndroidManifest.xml)"
+          cat > launcher/app/src/main/AndroidManifest.xml <<'FIN_DEL_ARCHIVO'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+              <queries>
+                  <package android:name="com.zksx2" />
+                  <package android:name="com.armsx3" />
+              </queries>
+              <application
+                  android:label="ARMSX2&amp;3"
+                  android:allowBackup="false"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          FIN_DEL_ARCHIVO
+          mkdir -p "$(dirname launcher/app/src/main/java/com/zksx23/hub/MainActivity.java)"
+          cat > launcher/app/src/main/java/com/zksx23/hub/MainActivity.java <<'FIN_DEL_ARCHIVO'
+          package com.zksx23.hub;
+
+          import android.app.Activity;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.content.pm.PackageInstaller;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+
+          public class MainActivity extends Activity {
+              static final String ACCION = "com.zksx23.hub.INSTALACION";
+              // nombre, paquete, archivo dentro del APK, Android mínimo
+              static final String[][] APPS = {
+                  {"PS2 · ZKSX2", "com.zksx2", "zksx2.apk", "26"},
+                  {"PS3 · ARMSX3", "com.armsx3", "armsx3.apk", "33"}
+              };
+              LinearLayout lista;
+
+              final BroadcastReceiver resultado = new BroadcastReceiver() {
+                  @Override public void onReceive(Context c, Intent i) {
+                      int st = i.getIntExtra(PackageInstaller.EXTRA_STATUS, -1);
+                      if (st == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                          Intent t = i.getParcelableExtra(Intent.EXTRA_INTENT);
+                          if (t != null) { t.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(t); }
+                      } else if (st == PackageInstaller.STATUS_SUCCESS) {
+                          Toast.makeText(c, "Instalado", Toast.LENGTH_SHORT).show();
+                          pintar();
+                      } else {
+                          Toast.makeText(c, "No se pudo instalar: " + i.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE), Toast.LENGTH_LONG).show();
+                      }
+                  }
+              };
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  ScrollView sv = new ScrollView(this);
+                  sv.setBackgroundColor(Color.rgb(16, 20, 24));
+                  lista = new LinearLayout(this);
+                  lista.setOrientation(LinearLayout.VERTICAL);
+                  int p = dp(20);
+                  lista.setPadding(p, dp(48), p, p);
+                  sv.addView(lista);
+                  setContentView(sv);
+                  IntentFilter f = new IntentFilter(ACCION);
+                  if (Build.VERSION.SDK_INT >= 33) registerReceiver(resultado, f, Context.RECEIVER_NOT_EXPORTED);
+                  else registerReceiver(resultado, f);
+              }
+
+              @Override protected void onResume() { super.onResume(); pintar(); }
+              @Override protected void onDestroy() { super.onDestroy(); unregisterReceiver(resultado); }
+
+              int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+              TextView texto(String s, int sp, int color) {
+                  TextView t = new TextView(this);
+                  t.setText(s); t.setTextSize(sp); t.setTextColor(color);
+                  return t;
+              }
+
+              boolean instalada(String paquete) {
+                  try { getPackageManager().getPackageInfo(paquete, 0); return true; }
+                  catch (Exception e) { return false; }
+              }
+
+              void pintar() {
+                  lista.removeAllViews();
+                  lista.addView(texto("ARMSX2&3", 30, Color.WHITE));
+                  lista.addView(texto("Emuladores de PS2 y PS3 en una sola app", 14, Color.LTGRAY));
+                  for (final String[] a : APPS) {
+                      final boolean ok = instalada(a[1]);
+                      boolean soportada = Build.VERSION.SDK_INT >= Integer.parseInt(a[3]);
+                      LinearLayout card = new LinearLayout(this);
+                      card.setOrientation(LinearLayout.VERTICAL);
+                      card.setBackgroundColor(Color.rgb(28, 34, 40));
+                      card.setPadding(dp(16), dp(16), dp(16), dp(16));
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                      lp.topMargin = dp(20);
+                      card.setLayoutParams(lp);
+                      card.addView(texto(a[0], 20, Color.WHITE));
+                      String estado = !soportada ? "Requiere Android " + (a[3].equals("33") ? "13" : a[3]) + " o superior"
+                                    : ok ? "Instalado" : "No instalado";
+                      card.addView(texto(estado, 14, Color.LTGRAY));
+                      if (soportada) {
+                          LinearLayout fila = new LinearLayout(this);
+                          fila.setGravity(Gravity.START);
+                          if (ok) {
+                              Button abrir = new Button(this);
+                              abrir.setText("Abrir");
+                              abrir.setOnClickListener(v -> {
+                                  Intent i = getPackageManager().getLaunchIntentForPackage(a[1]);
+                                  if (i != null) startActivity(i);
+                              });
+                              fila.addView(abrir);
+                          }
+                          Button inst = new Button(this);
+                          inst.setText(ok ? "Actualizar" : "Instalar");
+                          inst.setOnClickListener(v -> instalar(a[2]));
+                          fila.addView(inst);
+                          card.addView(fila);
+                      }
+                      lista.addView(card);
+                  }
+              }
+
+              void instalar(final String asset) {
+                  if (!getPackageManager().canRequestPackageInstalls()) {
+                      Toast.makeText(this, "Permite instalar apps desde ARMSX2&3 y pulsa de nuevo", Toast.LENGTH_LONG).show();
+                      startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                      return;
+                  }
+                  Toast.makeText(this, "Preparando instalación…", Toast.LENGTH_SHORT).show();
+                  new Thread(() -> {
+                      try {
+                          PackageInstaller pi = getPackageManager().getPackageInstaller();
+                          int id = pi.createSession(new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
+                          PackageInstaller.Session s = pi.openSession(id);
+                          try {
+                              OutputStream out = s.openWrite("app", 0, -1);
+                              InputStream in = getAssets().open(asset);
+                              byte[] buf = new byte[1 << 16];
+                              int n;
+                              while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                              s.fsync(out);
+                              out.close();
+                              in.close();
+                              PendingIntent pend = PendingIntent.getBroadcast(this, id,
+                                  new Intent(ACCION).setPackage(getPackageName()),
+                                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE);
+                              s.commit(pend.getIntentSender());
+                          } finally {
+                              s.close();
+                          }
+                      } catch (final Exception e) {
+                          runOnUiThread(() -> Toast.makeText(this, "Error: " + e.getMessage(), Toast.LENGTH_LONG).show());
+                      }
+                  }).start();
+              }
+          }
+          FIN_DEL_ARCHIVO
+      - name: Instalar SDK de Android
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Compilar APK
+        working-directory: launcher
+        env:
+          NUM: ${{ github.run_number }}
+        run: gradle :app:assembleRelease --no-daemon --stacktrace
+      - name: Publicar Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp launcher/app/build/outputs/apk/release/app-release.apk ARMSX2y3.apk
+          gh release create "combinado-${{ github.run_number }}" ARMSX2y3.apk \
+            --repo "${{ github.repository }}" \
+            --title "ARMSX2&3 combinado ${{ github.run_number }}" \
+            --notes "Lanzador propio que lleva dentro ZKSX2 (fork de ARMSX2 3.0.3, GPL-3.0) y ARMSX3 1.9.4 (GPL-2.0), sin modificar su código. Fuentes: https://github.com/ARMSX2/ARMSX2/tree/3.0.3 y https://github.com/ARMSX2/ARMSX3/tree/1.9.4"
